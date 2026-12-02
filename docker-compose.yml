@@ -1,0 +1,112 @@
+name: orderflow
+x-common: &common
+  APP_ENV: ${APP_ENV:-development}
+  ENABLE_FAULTS: ${ENABLE_FAULTS:-0}
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:?run make configure}
+  REDIS_URL: redis://redis:6379/0
+  DEPLOYMENT_VERSION: ${DEPLOYMENT_VERSION:-local}
+  GIT_SHA: ${GIT_SHA:-local}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_ENDPOINT:-}
+  LOG_DIRECTORY: /logs
+x-orders: &orders
+  <<: *common
+  DB_OWNER: orders
+  DATABASE_URL: postgresql+psycopg://orders:${ORDERS_PASSWORD}@postgres/orders
+  JWT_SECRET: ${JWT_SECRET}
+  INVENTORY_URL: http://inventory:8000
+  PAYMENTS_URL: http://payments:8000
+x-api: &api
+  image: orderflow-api:local
+  volumes: [logs:/logs]
+  restart: unless-stopped
+  depends_on:
+    postgres: {condition: service_healthy}
+    redis: {condition: service_healthy}
+  healthcheck:
+    test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://localhost:8000/ready',timeout=4)"]
+    interval: 5s
+    timeout: 6s
+    retries: 20
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      ORDERS_PASSWORD: ${ORDERS_PASSWORD}
+      INVENTORY_PASSWORD: ${INVENTORY_PASSWORD}
+      PAYMENTS_PASSWORD: ${PAYMENTS_PASSWORD}
+    volumes: [pg:/var/lib/postgresql/data, ./infrastructure/postgres:/docker-entrypoint-initdb.d:ro]
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7.4-alpine
+    command: redis-server --save "" --appendonly no
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 4s
+      timeout: 2s
+      retries: 20
+  orders:
+    build: .
+    <<: *api
+    command: sh -c 'alembic upgrade head && exec uvicorn services.orders.main:app --host 0.0.0.0 --no-access-log'
+    environment:
+      <<: *orders
+      SERVICE_NAME: orders
+  inventory:
+    <<: *api
+    command: sh -c 'alembic upgrade head && exec uvicorn services.inventory.main:app --host 0.0.0.0 --no-access-log'
+    environment:
+      <<: *common
+      DB_OWNER: inventory
+      SERVICE_NAME: inventory
+      DATABASE_URL: postgresql+psycopg://inventory:${INVENTORY_PASSWORD}@postgres/inventory
+  payments:
+    <<: *api
+    command: sh -c 'alembic upgrade head && exec uvicorn services.payments.main:app --host 0.0.0.0 --no-access-log'
+    environment:
+      <<: *common
+      DB_OWNER: payments
+      SERVICE_NAME: payments
+      ORDERS_URL: http://orders:8000
+      DATABASE_URL: postgresql+psycopg://payments:${PAYMENTS_PASSWORD}@postgres/payments
+  worker:
+    image: orderflow-api:local
+    pull_policy: never
+    restart: unless-stopped
+    command: celery -A services.orders.jobs:app worker -P threads -c 8 -l WARNING
+    environment:
+      <<: *orders
+      SERVICE_NAME: worker
+    volumes: [logs:/logs]
+    depends_on:
+      orders: {condition: service_healthy}
+      inventory: {condition: service_healthy}
+      payments: {condition: service_healthy}
+  beat:
+    image: orderflow-api:local
+    pull_policy: never
+    restart: unless-stopped
+    command: celery -A services.orders.jobs:app beat -s /tmp/celerybeat -l WARNING
+    environment:
+      <<: *orders
+      SERVICE_NAME: beat
+    volumes: [logs:/logs]
+    depends_on:
+      worker: {condition: service_started}
+  frontend:
+    build: ./frontend
+  gateway:
+    image: nginx:1.28-alpine
+    ports: ["127.0.0.1:${GATEWAY_PORT:-8080}:80"]
+    volumes: [./infrastructure/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro]
+    depends_on:
+      orders: {condition: service_healthy}
+      inventory: {condition: service_healthy}
+      frontend: {condition: service_started}
+volumes:
+  pg:
+  logs:
