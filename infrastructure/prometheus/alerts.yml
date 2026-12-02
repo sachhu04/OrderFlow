@@ -1,0 +1,10 @@
+groups:
+  - name: orderflow
+    rules:
+      - alert: OrderFlowServiceDown
+        expr: up == 0
+        for: 15s
+        labels: {severity: warning}
+      - alert: OrderFlowServerErrors
+        expr: 'sum by (job) (increase(orderflow_http_requests_total{status=~"5.."}[2m])) > 0'
+        labels: {severity: warning}

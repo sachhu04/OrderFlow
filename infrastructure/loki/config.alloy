@@ -1,0 +1,15 @@
+local.file_match "orderflow" {
+  path_targets = [{"__path__" = "/logs/*.log", "job" = "orderflow"}]
+}
+loki.source.file "orderflow" {
+  targets = local.file_match.orderflow.targets
+  forward_to = [loki.process.orderflow.receiver]
+}
+loki.process "orderflow" {
+  stage.json { expressions = { service = "service", severity = "severity" } }
+  stage.labels { values = { service = "", severity = "" } }
+  forward_to = [loki.write.local.receiver]
+}
+loki.write "local" {
+  endpoint { url = "http://loki:3100/loki/api/v1/push" }
+}
